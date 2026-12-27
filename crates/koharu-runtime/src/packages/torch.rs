@@ -140,6 +140,10 @@ impl Package for Torch {
     /// Loads libtorch from its folder, then the shim from its own. The shim
     /// finds libtorch's libraries already loaded, not beside it.
     fn load(&self, host: Host, gpu: &mut Device) -> Result<()> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(root) = std::env::var_os("KOHARU_SM61_DIR") {
+            return load_pascal(gpu, PathBuf::from(root));
+        }
         let backend = gpu.backend;
         let libtorch = LIBTORCH.folder(host, variant(backend));
         let shim = SHIM.folder(host, variant(backend));
@@ -173,4 +177,36 @@ fn set_cudnn(backend: Backend) -> Result<()> {
 
 fn shim_library() -> std::ffi::OsString {
     libloading::library_filename("koharu-torch")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn load_pascal(gpu: &Device, folder: PathBuf) -> Result<()> {
+    use anyhow::{Context, ensure};
+    use crate::hardware;
+    // Never redirect the bundled CUDA 13 packages or assume Vulkan ordinals
+    // map to CUDA ordinals on a multi-GPU system.
+    ensure!(gpu.backend == Backend::Vulkan, "SM61 requires the Vulkan backend");
+    let mut devices = hardware::gpus().iter().filter(|g| matches!(g.device.backend, Backend::Cuda { .. }));
+    let cuda = &devices.next().context("no CUDA device found")?.device;
+    ensure!(devices.next().is_none() && cuda.index == 0 &&
+        matches!(cuda.backend, Backend::Cuda { compute_capability: 61 }),
+        "SM61 requires exactly one visible CUDA device of capability 6.1");
+    ensure!(folder.is_absolute(), "KOHARU_SM61_DIR must be absolute");
+    let marker = std::fs::read_to_string(folder.join("sm61.ok"))
+        .context("missing SM61 build and GPU smoke-test marker")?;
+    ensure!(marker.trim() == "2.16.0-sm61-v1", "wrong SM61 package version");
+    let dlls = ["c10.dll", "c10_cuda.dll", "torch_cpu.dll", "torch_cuda.dll", "torch.dll"];
+    for name in dlls.into_iter().chain(["koharu-torch.dll"]) {
+        ensure!(folder.join(name).is_file(), "SM61 missing {name}");
+    }
+    hardware::hold_primary_context(0);
+    for name in dlls {
+        preload(&folder.join(name), false)?;
+    }
+    koharu_torch_sys::load(&[&folder.join(shim_library()), &folder.join("torch_cpu.dll")])?;
+    let rc = unsafe { koharu_torch_sys::aten_set_setting(koharu_torch_sys::ATEN_CUDNN_ENABLED, 0) };
+    ensure!(rc == 0, "could not disable cuDNN for SM61");
+    crate::PASCAL_TORCH.store(true, std::sync::atomic::Ordering::Release);
+    tracing::info!("SM61 Torch loaded for {} (CUDA:0 FP32); llama.cpp stays on Vulkan", cuda.description);
+    Ok(())
 }
