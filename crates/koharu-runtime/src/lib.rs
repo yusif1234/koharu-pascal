@@ -84,3 +84,11 @@ pub async fn hardware() -> Vec<Gpu> {
     }
     gpus
 }
+
+/// True only after the opt-in Windows Torch package loaded successfully.
+/// The public device continues to describe the Vulkan llama.cpp backend.
+pub fn pascal_torch_active() -> bool {
+    PASCAL_TORCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static PASCAL_TORCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
